@@ -43,12 +43,22 @@ interface Cluster {
 export function detectSwarms(quakes: Quake[]): { swarms: Swarm[]; loose: Quake[] } {
   const sorted = [...quakes].sort((a, b) => a.time - b.time);
   const clusters: Cluster[] = [];
+  // Clusters still inside the time window, in creation order. Events arrive
+  // in time order, so once a cluster fails the time gate it fails it for
+  // every later event too; dropping it from the search gives the same
+  // result as the Android loop over all clusters, but stays fast on a year
+  // of data (~30k events) instead of going quadratic.
+  let active: Cluster[] = [];
 
   for (const q of sorted) {
     let joined: Cluster | null = null;
-    for (const c of clusters) {
+    let expired = 0;
+    for (const c of active) {
       // Time gate first — cheapest reject.
-      if (q.time - c.maxTime > TIME_WINDOW_MS) continue;
+      if (q.time - c.maxTime > TIME_WINDOW_MS) {
+        expired++;
+        continue;
+      }
       const cLat = c.sumLat / c.events.length;
       const cLon = c.sumLon / c.events.length;
       if (haversineKm(q.lat, q.lon, cLat, cLon) <= RADIUS_KM) {
@@ -62,14 +72,17 @@ export function detectSwarms(quakes: Quake[]): { swarms: Swarm[]; loose: Quake[]
       joined.sumLon += q.lon;
       joined.maxTime = Math.max(joined.maxTime, q.time);
     } else {
-      clusters.push({
+      const c: Cluster = {
         events: [q],
         sumLat: q.lat,
         sumLon: q.lon,
         minTime: q.time,
         maxTime: q.time,
-      });
+      };
+      clusters.push(c);
+      active.push(c);
     }
+    if (expired > 0) active = active.filter((c) => q.time - c.maxTime <= TIME_WINDOW_MS);
   }
 
   const swarms: Swarm[] = [];

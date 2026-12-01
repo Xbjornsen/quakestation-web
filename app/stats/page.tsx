@@ -4,11 +4,12 @@ import Link from "next/link";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Activity, Layers, Flame, Gauge, Mountain } from "lucide-react";
 import { useGlobeStore } from "@/store/globeStore";
-import { useQuakes } from "@/hooks/useQuakes";
+import { useStatsQuakes } from "@/hooks/useStatsQuakes";
 import { useVolcanoes } from "@/hooks/useVolcanoes";
 import { detectSwarms, type Swarm } from "@/lib/swarm";
 import { magnitudeColor, rgbCss } from "@/lib/utils";
 import { TIME_WINDOWS, type Quake } from "@/lib/usgs";
+import { regionOf } from "@/lib/statsFeed";
 import type { Volcano } from "@/lib/features";
 
 const MAG_BUCKETS: Array<{ label: string; min: number; max: number; mid: number }> = [
@@ -43,13 +44,7 @@ const TREND_BUCKET_MS: Record<TrendUnit, number> = {
 };
 const TREND_UNIT_NAME: Record<TrendUnit, string> = { h: "hour", d: "day", w: "week" };
 
-function regionOf(place: string): string {
-  const idx = place.toLowerCase().lastIndexOf(" of ");
-  if (idx === -1) return place.trim();
-  return place.slice(idx + 4).trim();
-}
-
-function computeStats(quakes: Quake[], days: number): Stats {
+function computeStats(quakes: Quake[], days: number, swarmCount: number): Stats {
   const magHistogram = MAG_BUCKETS.map(() => 0);
   let biggest: Quake | null = null;
   let m5plus = 0;
@@ -107,11 +102,9 @@ function computeStats(quakes: Quake[], days: number): Stats {
     .sort((a, b) => b.count - a.count)
     .slice(0, 8);
 
-  const { swarms } = detectSwarms(quakes);
-
   return {
     total: quakes.length,
-    swarms: swarms.length,
+    swarms: swarmCount,
     biggest,
     m5plus,
     magHistogram,
@@ -188,12 +181,15 @@ export default function StatsPage() {
   // Seed from the globe's current window so the two start in sync, but
   // don't write back — picking "1y" here must never reach the globe.
   const [days, setDays] = useState(() => useGlobeStore.getState().days);
-  const { data, isLoading, isError } = useQuakes({ minMagnitude, days });
+  const { data, isLoading, isError } = useStatsQuakes({ minMagnitude, days });
   const { data: volcanoData } = useVolcanoes(true);
 
   const quakes = useMemo(() => data?.quakes ?? [], [data]);
-  const stats = useMemo(() => computeStats(quakes, days), [quakes, days]);
   const swarms = useMemo(() => detectSwarms(quakes).swarms, [quakes]);
+  const stats = useMemo(
+    () => computeStats(quakes, days, swarms.length),
+    [quakes, days, swarms.length],
+  );
   const swarmStats = useMemo(() => computeSwarmStats(swarms), [swarms]);
   const volcanoes = useMemo(() => volcanoData ?? [], [volcanoData]);
   const vStats = useMemo(() => computeVolcanoStats(volcanoes), [volcanoes]);

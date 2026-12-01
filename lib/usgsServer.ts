@@ -14,7 +14,8 @@
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { Quake } from "./usgs";
+import { buildUsgsUrl, parseUsgs, type Quake } from "./usgs";
+import { DAY_MS, USGS_MAX_LIMIT, planChunks, type Chunk } from "./statsFeed";
 
 export interface FixtureFile {
   generated: number;
@@ -52,6 +53,101 @@ export function queryFixture(
     .filter((q) => q.mag >= minMagnitude && q.time >= start && q.time <= fx.generated)
     .sort((a, b) => b.time - a.time)
     .slice(0, limit);
+}
+
+// --- Full-window fetch for the stats page --------------------------------
+//
+// One USGS query returns at most USGS_MAX_LIMIT events, newest first, so a
+// long window (a year of M2.5+ is ~30k events) has to be fetched in pieces.
+// The window is split on fixed 30-day boundaries; a piece that still hits the
+// cap (a huge aftershock sequence) is halved until it doesn't.
+
+const CHUNK_MS = 30 * DAY_MS;
+// Past chunks only change when USGS revises an event, so they're reused for
+// an hour per server instance; the chunk containing "now" is always fetched
+// fresh (the route's own Cache-Control covers that).
+const COMPLETE_CHUNK_TTL_MS = 60 * 60 * 1000;
+const MIN_SPLIT_MS = 60 * 60 * 1000;
+const CONCURRENCY = 4;
+
+type FetchLike = (url: string) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+
+const chunkCache = new Map<string, { expires: number; quakes: Promise<Quake[]> }>();
+
+export function clearChunkCache() {
+  chunkCache.clear();
+}
+
+async function fetchRange(
+  minMagnitude: number,
+  from: number,
+  to: number,
+  fetchImpl: FetchLike,
+): Promise<Quake[]> {
+  const url = buildUsgsUrl({
+    minMagnitude,
+    startTime: new Date(from).toISOString(),
+    // USGS end times are inclusive; chunks are half-open.
+    endTime: new Date(to - 1).toISOString(),
+    limit: USGS_MAX_LIMIT,
+  });
+  const res = await fetchImpl(url);
+  if (!res.ok) throw new Error(`USGS ${res.status}`);
+  const quakes = parseUsgs((await res.json()) as Parameters<typeof parseUsgs>[0]);
+  if (quakes.length >= USGS_MAX_LIMIT && to - from > MIN_SPLIT_MS) {
+    const mid = from + Math.floor((to - from) / 2);
+    const [a, b] = await Promise.all([
+      fetchRange(minMagnitude, from, mid, fetchImpl),
+      fetchRange(minMagnitude, mid, to, fetchImpl),
+    ]);
+    return [...a, ...b];
+  }
+  return quakes;
+}
+
+function fetchChunk(
+  minMagnitude: number,
+  chunk: Chunk,
+  fetchImpl: FetchLike,
+  now: number,
+): Promise<Quake[]> {
+  if (!chunk.complete) return fetchRange(minMagnitude, chunk.from, chunk.to, fetchImpl);
+  const key = `${minMagnitude}|${chunk.from}`;
+  for (const [k, v] of chunkCache) if (v.expires <= now) chunkCache.delete(k);
+  const hit = chunkCache.get(key);
+  if (hit) return hit.quakes;
+  const quakes = fetchRange(minMagnitude, chunk.from, chunk.to, fetchImpl);
+  chunkCache.set(key, { expires: now + COMPLETE_CHUNK_TTL_MS, quakes });
+  quakes.catch(() => chunkCache.delete(key));
+  return quakes;
+}
+
+// Every event of magnitude >= minMagnitude in the last `days`, newest first.
+export async function fetchWindow(
+  { minMagnitude, days, now = Date.now() }: { minMagnitude: number; days: number; now?: number },
+  fetchImpl: FetchLike = (url) => fetch(url, { cache: "no-store" }),
+): Promise<Quake[]> {
+  const start = now - days * DAY_MS;
+  const chunks = planChunks(start, now, CHUNK_MS);
+  const results: Quake[][] = new Array(chunks.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, async () => {
+      while (next < chunks.length) {
+        const i = next++;
+        results[i] = await fetchChunk(minMagnitude, chunks[i], fetchImpl, now);
+      }
+    }),
+  );
+  const seen = new Set<string>();
+  return results
+    .flat()
+    .filter((q) => {
+      if (q.time < start || q.time > now || seen.has(q.id)) return false;
+      seen.add(q.id);
+      return true;
+    })
+    .sort((a, b) => b.time - a.time);
 }
 
 // Fetch a single event's headline fields by USGS id, for server-side deep-link

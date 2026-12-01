@@ -72,3 +72,57 @@ describe("detectSwarms", () => {
     expect(Math.abs(swarms[0].centroidLon)).toBeGreaterThan(179);
   });
 });
+
+// The original all-clusters loop (as in the Android app), kept as a reference:
+// detectSwarms retires out-of-window clusters for speed and must give the
+// same clusters in the same order.
+function referenceClusters(quakes: ReturnType<typeof q>[]): string[][] {
+  const R = 6371;
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const hav = (aLat: number, aLon: number, bLat: number, bLon: number) => {
+    const a =
+      Math.sin(rad(bLat - aLat) / 2) ** 2 +
+      Math.cos(rad(aLat)) * Math.cos(rad(bLat)) * Math.sin(rad(bLon - aLon) / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+  };
+  const clusters: { ids: string[]; sumLat: number; sumLon: number; maxTime: number }[] = [];
+  for (const e of [...quakes].sort((a, b) => a.time - b.time)) {
+    const c = clusters.find(
+      (c) =>
+        e.time - c.maxTime <= 48 * HOUR &&
+        hav(e.lat, e.lon, c.sumLat / c.ids.length, c.sumLon / c.ids.length) <= 200,
+    );
+    if (c) {
+      c.ids.push(e.id);
+      c.sumLat += e.lat;
+      c.sumLon += e.lon;
+      c.maxTime = Math.max(c.maxTime, e.time);
+    } else clusters.push({ ids: [e.id], sumLat: e.lat, sumLon: e.lon, maxTime: e.time });
+  }
+  return clusters.filter((c) => c.ids.length >= 3).map((c) => c.ids);
+}
+
+describe("detectSwarms on long windows", () => {
+  // Seeded so a failure is reproducible.
+  let seed = 42;
+  const rand = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+
+  it("matches the all-clusters reference on a year of clustered events", () => {
+    const hotspots = Array.from({ length: 40 }, () => ({
+      lat: rand() * 140 - 70,
+      lon: rand() * 360 - 180,
+    }));
+    const events = Array.from({ length: 4000 }, () => {
+      const h = hotspots[Math.floor(rand() * hotspots.length)];
+      return q({
+        lat: h.lat + (rand() - 0.5) * 4,
+        lon: h.lon + (rand() - 0.5) * 4,
+        time: Math.floor(rand() * 365 * 24) * HOUR,
+        mag: 2.5 + rand() * 4,
+      });
+    });
+    const got = detectSwarms(events).swarms.map((s) => s.events.map((e) => e.id));
+    expect(got.length).toBeGreaterThan(10);
+    expect(got).toEqual(referenceClusters(events));
+  });
+});
